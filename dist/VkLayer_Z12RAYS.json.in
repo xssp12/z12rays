@@ -1,0 +1,17 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_Z12RAYS_ray_tracing",
+    "type": "GLOBAL",
+    "library_path": "@LIBRARY_PATH@",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Ray tracing for BeamNG.drive (active only for the apps listed in z12rays.conf)",
+    "functions": {
+      "vkGetInstanceProcAddr": "Z12RAYS_GetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "Z12RAYS_GetDeviceProcAddr",
+      "vkNegotiateLoaderLayerInterfaceVersion": "Z12RAYS_NegotiateLoaderLayerInterfaceVersion"
+    },
+    "disable_environment": { "DISABLE_Z12RAYS": "1" }
+  }
+}

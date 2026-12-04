@@ -1,0 +1,40 @@
+#version 460
+// Z12RAYS RT module: trace primary rays from the game camera through the acceleration structure built from the decoded
+// geometry; writes (log distance << 8 | category) per pixel, the same encoding as the raster view of z12rays_rt_decode.
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(binding = 0) uniform accelerationStructureEXT tlas;
+layout(std430, binding = 1) readonly buffer Cats { uint cats[]; };   // triangle records (12 uints), category in [1] >> 24
+layout(std430, binding = 2) writeonly buffer Image { uint img[]; };
+layout(push_constant) uniform PC { uint64_t camAddr; uint w2sOff, eyeOff, remOff, width, height, pad; } pc;
+
+vec3 rd3(uint64_t a) { U32 p = U32(a); return vec3(uintBitsToFloat(p.v[0]), uintBitsToFloat(p.v[1]), uintBitsToFloat(p.v[2])); }
+
+void main() {
+    if (gl_GlobalInvocationID.x >= pc.width || gl_GlobalInvocationID.y >= pc.height) return;
+    U32 m = U32(pc.camAddr + pc.w2sOff);
+    mat4 M;
+    for (int c = 0; c < 4; c++) M[c] = vec4(uintBitsToFloat(m.v[c * 4]), uintBitsToFloat(m.v[c * 4 + 1]), uintBitsToFloat(m.v[c * 4 + 2]), uintBitsToFloat(m.v[c * 4 + 3]));
+    mat4 Mi = inverse(M);
+    vec3 eye = rd3(pc.camAddr + pc.eyeOff) + rd3(pc.camAddr + pc.remOff);
+    vec2 ndc = (vec2(gl_GlobalInvocationID.xy) + 0.5) / vec2(pc.width, pc.height) * 2.0 - 1.0;
+    vec4 a = Mi * vec4(ndc, 0.25, 1.0), b = Mi * vec4(ndc, 0.75, 1.0);   // two points on the pixel's ray (camera-relative)
+    vec3 pa = a.xyz / a.w, pb = b.xyz / b.w;
+    vec3 dir = normalize(pb - pa);
+    if (dot(dir, pa) < 0.0) dir = -dir;   // forward, whatever the depth convention
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFF, eye, 0.05, dir, 20000.0);
+    while (rayQueryProceedEXT(rq)) {}
+    uint outv = 0xFFFFFFFFu;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        uint q = uint(clamp(log2(1.0 + t) / 13.0, 0.0, 1.0) * 16777215.0);
+        outv = (q << 8) | ((cats[prim * 12u + 1u] >> 24) & 7u);
+    }
+    img[gl_GlobalInvocationID.y * pc.width + gl_GlobalInvocationID.x] = outv;
+}

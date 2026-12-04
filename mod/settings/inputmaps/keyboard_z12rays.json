@@ -1,0 +1,6 @@
+{
+  "bindings":[
+    {"control":"ctrl alt r", "action":"z12rays_toggle_rt"},
+    {"control":"ctrl alt j", "action":"z12rays_menu"}
+  ]
+}

@@ -1,0 +1,662 @@
+#version 460
+// Z12RAYS RT module: decode BeamNG's geometry from its own GPU buffers (device addresses) and splat it.
+// Modes: 0 bindless meshes (arena vertex pulling), 1 classic vertex-buffer meshes (cspInstance/cspPrimitive),
+//        2 terrain (cell grid + heightmap). PASS 0: world bounding box, 1: top-down height map, 2: game-camera view (the offline
+//        capture's checks), 3: the scene's triangles for the acceleration structures, 4: probe, 5: the nearest lights,
+//        6: each job's cost.
+// One workgroup per (job, sub-draw).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_atomic_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+
+struct Job {
+    uint64_t indexAddr, instAddr, argsAddr, countAddr, metaAddr, compactAddr;
+    uint64_t vtxAddr, objAddr, primAddr, cellAddr, vtx2Addr;
+    uint kind, indexType, firstIndex, indexCount;
+    int vertexOffset; uint firstInstance, instanceCount, stride;
+    uint primOffset, drawIndexOffset, maxDraws, argStride;
+    uint pageSet, category, mode, posFormat;
+    uint posOffset, heightIdx, indexed, matRef;   // matRef: material reference of CPU bindless draws
+    uint stride2, posOffset2, pad2, pad3;
+    uint instCap, compactCap, metaCap, indexCap;   // element counts of the buffers behind the addresses (bounds checks; terrain: metaCap = cells)
+    uint64_t uvAddr, matAddr;                      // classic: UV attribute stream, material block (snapshot)
+    uint uvStride, uvOffset, uvFormat, texBase;    // uvFormat: 0 none, 1 float2, 2 half2, 3 half2 packed in a uint, 4 float4 (uv1 in zw)
+    uint64_t nrmAddr;                              // classic vertex normals
+    uint nrmStride, nrmOffset, nrmFormat, pad5;    // nrmFormat: 0 none, 1 float3, 2 half4, 3 snorm8x4, 4 unorm8x4, 5 a2b10g10r10 unorm, 6 snorm16x4, 7 bgra8 unorm, 8 uint3 (.y R11G11B10)
+};
+layout(std430, binding = 0) readonly buffer Jobs { Job jobs[]; };
+layout(std430, binding = 1) readonly buffer Pages { uint64_t pages[]; };   // 16 per page set
+layout(std430, binding = 2) buffer Bbox { uint bb[8]; uint stats[8]; uint terr[16]; };   // min xyz, max xyz (ordered uints); stats; terr: the
+                                                                                        // static decode's terrain counts (its buffer only)
+layout(std430, binding = 3) buffer Image { uint img[]; };
+layout(binding = 4) uniform texture2D heightMaps[16];   // terrain heightmaps 0..7, their layer maps 8..15 (1.0 = empty: a hole)
+layout(std430, binding = 5) writeonly buffer Tris { float tri[]; };   // pass 3: world-space triangle soup, 3 vertices of 16 B (float3 + packed normal, 0 = none)
+layout(std430, binding = 6) writeonly buffer TriRec { uint triRec[]; };
+layout(std430, binding = 7) buffer Dedupe { uint64_t dedupe[]; };   // static decode: claimed (sub-mesh, instance) keys (pc.width entries, power of 2)
+shared uint sClaim;
+shared uint sOpaque;
+// the first workgroup to claim a key decodes that instance; later views' copies of it skip (a full table lets everything through)
+bool claimKey(uint64_t key, uint cap) {
+    uint h = uint(key ^ (key >> 29)) * 2654435761u ^ uint(key >> 32) * 2246822519u;
+    for (uint probe = 0u; probe < 32u; probe++) {
+        uint slot = (h + probe) & (cap - 1u);
+        uint64_t prev = atomicCompSwap(dedupe[slot], 0ul, key);
+        if (prev == 0ul) return true;
+        if (prev == key) return false;
+    }
+    return true;
+}   // pass 3: 12 uints per triangle (material, emissive | category << 24, uv0..2 as half2, colours 0..2, paint data 0..3)
+layout(push_constant) uniform PC {
+    uint pass_; uint size; uint maxInstances; uint triStep;
+    uint64_t camAddr; uint w2sOff, eyeOff, remOff, width, height, jobBase;
+    vec3 camPos; float radius;   // pass 3 (append mode): drop triangles farther than radius from camPos (0 = keep all)
+} pc;
+
+bool gBad = false;   // this triangle touched something out of bounds: never read it (no GPU faults on inconsistent data)
+uint rd(uint64_t a) { return U32(a & ~uint64_t(3)).v[0]; }
+
+// a terrain instance's cell (instancesBuffer[inst].terrainCellIndex at +108 -> TerrainCellData, 32 bytes, in terrain space 0..1).
+// false: an index past the table, or a cell this terrain cannot have (a torn or stale record): no triangles rather than terrain in
+// the wrong place, whose shadow covers whatever is under it
+bool terrainCell(Job j, uint64_t instMat, out vec2 off, out float scale, out float hm, out float ws, out float th) {
+    const uint ci = rd(instMat + 108u);
+    off = vec2(0.0); scale = 1.0; hm = 1.0; ws = 1.0; th = 1.0;
+    if (ci >= j.metaCap) return false;   // (terrain: metaCap = the cell table's entries)
+    U32 c = U32(j.cellAddr + uint64_t(ci) * 32u);
+    off = vec2(uintBitsToFloat(c.v[0]), uintBitsToFloat(c.v[1]));
+    scale = uintBitsToFloat(c.v[2]); hm = uintBitsToFloat(c.v[3]); ws = uintBitsToFloat(c.v[4]); th = uintBitsToFloat(c.v[5]);
+    return scale > 0.0 && scale <= 1.001 && all(greaterThanEqual(off, vec2(-0.01))) && all(lessThanEqual(off, vec2(1.01)))
+        && hm >= 1.0 && hm <= 65536.0 && ws > 0.0 && ws < 1e4 && th > 0.0 && th < 1e5;
+}
+
+// the static decode's terrain coverage: per terrain (heightmap 0..3) a grid over terrain space with the finest cell scale drawn over
+// each texel (float bits: positive floats order as uints). Every view draws terrain at its own detail (the main camera fine, shadow
+// cascades and cube faces coarse); the static scene keeps, everywhere, only the finest cell any view drew (pass 7 fills the grid)
+const uint kCovRes = 512u;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CovU32 { uint v[]; };
+uint64_t covAddr() { return uint64_t(terr[14]) | (uint64_t(terr[15]) << 32); }   // (static decode only: terr[] is in its counter)
+uint covIndex(uint layer, vec2 p) {
+    const uvec2 t = uvec2(clamp(p * float(kCovRes), vec2(0.0), vec2(float(kCovRes) - 1.0)));
+    return (layer * kCovRes + t.y) * kCovRes + t.x;
+}
+uint64_t arena(uint pageSet, uint off) {
+    uint pi = pageSet * 16u + (off >> 28);
+    if (pi >= uint(pages.length())) { gBad = true; return pages[0]; }   // (never past the bound page table)
+    uint64_t p = pages[pi];
+    if (p == 0ul) { gBad = true; return pages[pageSet * 16u]; }   // unpopulated page: read a valid one, drop the triangle
+    return p + uint64_t(off & 0x0FFFFFFFu);
+}
+vec3 rd3(uint64_t a) { U32 p = U32(a); return vec3(uintBitsToFloat(p.v[0]), uintBitsToFloat(p.v[1]), uintBitsToFloat(p.v[2])); }
+uint64_t arenaSafe(uint pageSet, uint off) {   // 0 for an unpopulated page (no effect on the triangle)
+    uint pi = pageSet * 16u + (off >> 28);
+    if (pi >= uint(pages.length())) return 0ul;
+    uint64_t p = pages[pi];
+    return p == 0ul ? 0ul : p + uint64_t(off & 0x0FFFFFFFu);
+}
+// the static scene's light test (shadow rays: sun, sky, lamps): can this draw's surface let light through anywhere? Its triangles
+// get record category bit 7 if not: shadow rays accept them without a material read (rt_static_opaque 1; 2: pieces of their own
+// the hardware traverses as opaque, measured slower). The kernels' opacity rules (hitSurface, blocksLight: the static world blocks at opacity > 0.02),
+// conservatively: anything unknown or unreadable counts as see-through. stats[5] == 1: classify (the static decode only);
+// stats[6..7]: the material CBV table's address (bindless material references with bit 0 set)
+uint drawOpacity(Job j, uint matRef) {   // 7: opaque; else why not: 0 vehicle, 1 terrain, 2 decal, 3 terrain map, 4 no material read, 5 v0, 6 v1.5
+    if (j.category == 1u) return 0u;     // vehicle parts (glass)
+    if (j.category == 4u) return 1u;     // terrain (holes, met from below, far terrain)
+    if (j.posFormat == 2u) return 2u;    // road decals
+    if (matRef == 0xFFFFFFFFu) return 7u;    // no material: solid
+    if (matRef == 0xFFFFFFFDu) return 3u;    // (terrain base map)
+    uint64_t mat = 0ul;
+    if (matRef == 0xFFFFFFFEu) mat = j.matAddr;   // classic: the material block snapshot
+    else if ((matRef & 1u) != 0u) {
+        const uint64_t t = (uint64_t(stats[7]) << 32) | uint64_t(stats[6]);
+        if (t == 0ul) return 4u;
+        const uint64_t e = t + uint64_t((matRef >> 1) & 8191u) * 8ul;
+        mat = (uint64_t(rd(e + 4ul)) << 32) | uint64_t(rd(e));
+    } else mat = arenaSafe(j.pageSet, matRef);
+    if (mat == 0ul) return 4u;
+    if (((j.pad2 >> 12) & 16u) != 0u) {   // version 0: diffuse alpha x maps against the alpha test, else clear below 0.05
+        const uint64_t ly = mat + 160ul;
+        // (no map that could carry alpha: the colour's alpha decides everywhere, against the test value if there is one)
+        if ((rd(ly + 316ul) & 65u) != 0u) return 5u;
+        const float at = uintBitsToFloat(rd(mat + 84ul)), a = uintBitsToFloat(rd(ly + 12ul));
+        return (at > 0.0 ? a >= at : a > 0.05) && a > 0.02 ? 7u : 5u;
+    }
+    const uint64_t layer = mat + 80ul;   // 1.5: opacity factor x opacity map against the alpha test (no map: the factor decides)
+    if ((rd(layer + 160ul) & 1u) != 0u) return 6u;
+    const float at = uintBitsToFloat(rd(mat + 4ul)), op = uintBitsToFloat(rd(layer + 12ul));
+    return (at > 0.0 ? op >= at : true) && op > 0.02 ? 7u : 6u;
+}
+vec3 readPos(uint64_t a, uint fmt) {
+    if (fmt == 1u) {   // R16G16B16A16_SFLOAT
+        uint lo = rd(a), hi = rd(a + 4u);
+        if ((a & 2u) != 0u) { uint w2 = rd(a + 8u); return vec3(unpackHalf2x16(lo >> 16 | hi << 16), unpackHalf2x16(hi >> 16 | w2 << 16).x); }
+        return vec3(unpackHalf2x16(lo), unpackHalf2x16(hi).x);
+    }
+    return rd3(a);     // R32G32B32(A32)_SFLOAT
+}
+// position of vertex `vtx` for vertex-buffer meshes; format 2: 3 x 21-bit integers across two uint attributes, x 1/1024
+vec3 fetchPos(Job j, uint vtx) {
+    if (j.posFormat == 2u) {
+        uint a = rd(j.vtxAddr + uint64_t(vtx) * j.stride + j.posOffset), b = rd(j.vtx2Addr + uint64_t(vtx) * j.stride2 + j.posOffset2);
+        uvec3 q = uvec3(a & 0x1FFFFFu, ((a >> 21) | ((b & 0x3FFu) << 11)) & 0x1FFFFFu, (b >> 10) & 0x1FFFFFu);
+        return vec3(q) * 0.000976562966;
+    }
+    return readPos(j.vtxAddr + uint64_t(vtx) * j.stride + j.posOffset, j.posFormat);
+}
+vec3 unpackNormal(uint p);
+// classic vertex normal (object space)
+vec3 fetchNormal(Job j, uint vtx) {
+    uint64_t a = j.nrmAddr + uint64_t(vtx) * j.nrmStride + j.nrmOffset;
+    if (j.nrmFormat == 1u) return rd3(a);
+    if (j.nrmFormat == 2u) return readPos(a, 1u);
+    if (j.nrmFormat == 3u) return unpackSnorm4x8(rd(a)).xyz;
+    if (j.nrmFormat == 4u) return unpackUnorm4x8(rd(a)).xyz * 2.0 - 1.0;
+    if (j.nrmFormat == 5u) { uint w = rd(a); return vec3(w & 1023u, (w >> 10) & 1023u, (w >> 20) & 1023u) / 1023.0 * 2.0 - 1.0; }
+    if (j.nrmFormat == 6u) return vec3(unpackSnorm2x16(rd(a)), unpackSnorm2x16(rd(a + 4u)).x);
+    if (j.nrmFormat == 7u) return unpackUnorm4x8(rd(a)).zyx * 2.0 - 1.0;
+    if (j.nrmFormat == 8u) return unpackNormal(rd(a + 4u));
+    return vec3(0.0);
+}
+// column-major float4x4 (translation in floats 12-14)
+vec3 xform(uint64_t m, vec3 p) {
+    U32 q = U32(m);
+    vec3 c0 = vec3(uintBitsToFloat(q.v[0]), uintBitsToFloat(q.v[1]), uintBitsToFloat(q.v[2]));
+    vec3 c1 = vec3(uintBitsToFloat(q.v[4]), uintBitsToFloat(q.v[5]), uintBitsToFloat(q.v[6]));
+    vec3 c2 = vec3(uintBitsToFloat(q.v[8]), uintBitsToFloat(q.v[9]), uintBitsToFloat(q.v[10]));
+    vec3 c3 = vec3(uintBitsToFloat(q.v[12]), uintBitsToFloat(q.v[13]), uintBitsToFloat(q.v[14]));
+    return c0 * p.x + c1 * p.y + c2 * p.z + c3;
+}
+mat4 loadXf(uint64_t m) {   // affine 4x3 (columns) as a mat4
+    U32 q = U32(m);
+    return mat4(vec4(uintBitsToFloat(q.v[0]), uintBitsToFloat(q.v[1]), uintBitsToFloat(q.v[2]), 0.0),
+                vec4(uintBitsToFloat(q.v[4]), uintBitsToFloat(q.v[5]), uintBitsToFloat(q.v[6]), 0.0),
+                vec4(uintBitsToFloat(q.v[8]), uintBitsToFloat(q.v[9]), uintBitsToFloat(q.v[10]), 0.0),
+                vec4(uintBitsToFloat(q.v[12]), uintBitsToFloat(q.v[13]), uintBitsToFloat(q.v[14]), 1.0));
+}
+vec3 unpackNormal(uint p) { return normalize(vec3(p & 2047u, (p >> 11) & 2047u, p >> 22) / vec3(2047.0, 2047.0, 1023.0) * 2.0 - 1.0); }   // R11G11B10 (packing.h.hlsl)
+uint packNormal(vec3 v) {
+    v = clamp(normalize(v) * 0.5 + 0.5, 0.0, 1.0);
+    return uint(v.x * 2047.0 + 0.5) | (uint(v.y * 2047.0 + 0.5) << 11) | (uint(v.z * 1023.0 + 0.5) << 22);
+}
+uint ordered(float f) { uint u = floatBitsToUint(f); return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u; }
+float unordered(uint u) { return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7FFFFFFFu : ~u); }
+
+uint indexAt(Job j, uint i) {
+    if (i >= j.indexCap) { gBad = true; return 0u; }
+    if (j.indexType == 1u) return rd(j.indexAddr + uint64_t(i) * 4u);          // uint32
+    uint64_t a = j.indexAddr + uint64_t(i) * 2u;                                 // uint16
+    uint w = rd(a);
+    return (a & 2u) != 0u ? w >> 16 : w & 0xFFFFu;
+}
+
+void emit(Job j, vec3 w) {
+    if (any(isnan(w)) || any(isinf(w)) || any(greaterThan(abs(w), vec3(1e6)))) { atomicAdd(stats[1], 1u); return; }
+    if (pc.pass_ == 0u) {
+        atomicAdd(stats[0], 1u);
+        if (j.mode != 0u) return;   // top-down extent from the mesh geometry (skips sky/ocean-sized planes)
+        atomicMin(bb[0], ordered(w.x)); atomicMin(bb[1], ordered(w.y)); atomicMin(bb[2], ordered(w.z));
+        atomicMax(bb[3], ordered(w.x)); atomicMax(bb[4], ordered(w.y)); atomicMax(bb[5], ordered(w.z));
+        return;
+    }
+    if (pc.pass_ == 2u) {   // svPos = worldToScreenPos0 * (posWs - eyePosWorld - cameraRemainder): camera-relative
+        vec3 eye = rd3(pc.camAddr + pc.eyeOff), rem = rd3(pc.camAddr + pc.remOff);
+        U32 m = U32(pc.camAddr + pc.w2sOff);
+        vec4 c0 = vec4(uintBitsToFloat(m.v[0]), uintBitsToFloat(m.v[1]), uintBitsToFloat(m.v[2]), uintBitsToFloat(m.v[3]));
+        vec4 c1 = vec4(uintBitsToFloat(m.v[4]), uintBitsToFloat(m.v[5]), uintBitsToFloat(m.v[6]), uintBitsToFloat(m.v[7]));
+        vec4 c2 = vec4(uintBitsToFloat(m.v[8]), uintBitsToFloat(m.v[9]), uintBitsToFloat(m.v[10]), uintBitsToFloat(m.v[11]));
+        vec4 c3 = vec4(uintBitsToFloat(m.v[12]), uintBitsToFloat(m.v[13]), uintBitsToFloat(m.v[14]), uintBitsToFloat(m.v[15]));
+        vec3 rel = w - eye - rem;
+        vec4 clip = c0 * rel.x + c1 * rel.y + c2 * rel.z + c3;
+        if (clip.w <= 0.01) return;
+        vec2 ndc = clip.xy / clip.w;
+        if (any(greaterThan(abs(ndc), vec2(1.0)))) return;
+        ivec2 px = clamp(ivec2((ndc * 0.5 + 0.5) * vec2(pc.width, pc.height)), ivec2(0), ivec2(pc.width - 1u, pc.height - 1u));
+        uint q = uint(clamp(log2(1.0 + length(rel)) / 13.0, 0.0, 1.0) * 16777215.0);   // log distance, 0..8 km
+        atomicMin(img[px.y * pc.width + px.x], (q << 8) | j.category);
+        return;
+    }
+    vec3 lo = vec3(unordered(bb[0]), unordered(bb[1]), unordered(bb[2]));
+    vec3 hi = vec3(unordered(bb[3]), unordered(bb[4]), unordered(bb[5]));
+    float ext = max(hi.x - lo.x, hi.y - lo.y);
+    vec2 uv = (w.xy - lo.xy) / max(ext, 1.0);
+    ivec2 px = ivec2(uv.x * float(pc.size), (1.0 - uv.y) * float(pc.size));   // north up
+    if (any(lessThan(px, ivec2(0))) || any(greaterThanEqual(px, ivec2(pc.size)))) return;
+    float h = clamp((w.z - lo.z) / max(hi.z - lo.z, 1.0), 0.0, 1.0);
+    atomicMax(img[px.y * pc.size + px.x], (uint(h * 16777215.0) << 8) | j.category);
+}
+
+// pass 2: rasterize the triangle into the camera view (depth = log distance, nearest wins); big triangles are sampled
+vec4 project(vec3 w, out float dist) {
+    vec3 eye = rd3(pc.camAddr + pc.eyeOff), rem = rd3(pc.camAddr + pc.remOff);
+    U32 m = U32(pc.camAddr + pc.w2sOff);
+    vec4 c0 = vec4(uintBitsToFloat(m.v[0]), uintBitsToFloat(m.v[1]), uintBitsToFloat(m.v[2]), uintBitsToFloat(m.v[3]));
+    vec4 c1 = vec4(uintBitsToFloat(m.v[4]), uintBitsToFloat(m.v[5]), uintBitsToFloat(m.v[6]), uintBitsToFloat(m.v[7]));
+    vec4 c2 = vec4(uintBitsToFloat(m.v[8]), uintBitsToFloat(m.v[9]), uintBitsToFloat(m.v[10]), uintBitsToFloat(m.v[11]));
+    vec4 c3 = vec4(uintBitsToFloat(m.v[12]), uintBitsToFloat(m.v[13]), uintBitsToFloat(m.v[14]), uintBitsToFloat(m.v[15]));
+    vec3 rel = w - eye - rem;
+    dist = length(rel);
+    return c0 * rel.x + c1 * rel.y + c2 * rel.z + c3;
+}
+void raster(Job j, vec3 w0, vec3 w1, vec3 w2) {
+    float d0, d1, d2;
+    vec4 p0 = project(w0, d0), p1 = project(w1, d1), p2 = project(w2, d2);
+    if (p0.w <= 0.05 || p1.w <= 0.05 || p2.w <= 0.05) return;   // (no near clipping: skip triangles crossing the camera plane)
+    vec2 sz = vec2(pc.width, pc.height);
+    vec2 s0 = (p0.xy / p0.w * 0.5 + 0.5) * sz, s1 = (p1.xy / p1.w * 0.5 + 0.5) * sz, s2 = (p2.xy / p2.w * 0.5 + 0.5) * sz;
+    vec2 lo = floor(min(s0, min(s1, s2))), hi = ceil(max(s0, max(s1, s2)));
+    lo = max(lo, vec2(0)); hi = min(hi, sz - 1.0);
+    if (any(greaterThan(lo, hi))) return;
+    float area = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
+    if (abs(area) < 1e-6) return;
+    float step_ = max(1.0, max(hi.x - lo.x, hi.y - lo.y) / 96.0);   // at most ~96 x 96 samples per triangle
+    for (float y = lo.y; y <= hi.y; y += step_)
+        for (float x = lo.x; x <= hi.x; x += step_) {
+            vec2 p = vec2(x, y) + 0.5;
+            float b0 = ((s1.x - p.x) * (s2.y - p.y) - (s1.y - p.y) * (s2.x - p.x)) / area;
+            float b1 = ((s2.x - p.x) * (s0.y - p.y) - (s2.y - p.y) * (s0.x - p.x)) / area;
+            float b2 = 1.0 - b0 - b1;
+            if (b0 < 0.0 || b1 < 0.0 || b2 < 0.0) continue;
+            float dist = b0 * d0 + b1 * d1 + b2 * d2;
+            uint q = uint(clamp(log2(1.0 + dist) / 13.0, 0.0, 1.0) * 16777215.0);
+            ivec2 px = ivec2(p);
+            int r = int(ceil(step_)) - 1;   // fill the sample's footprint when sampling sparsely
+            for (int oy = 0; oy <= r; oy++) for (int ox = 0; ox <= r; ox++) {
+                ivec2 pp = min(px + ivec2(ox, oy), ivec2(sz) - 1);
+                atomicMin(img[pp.y * pc.width + pp.x], (q << 8) | j.category);
+            }
+        }
+}
+
+// pass 5 (light selection): bucket of light i of the game's clustered list (ClusterLight, 160 B) by the distance of its
+// sphere from the camera (sqrt-spaced over the range), 64 = not selectable (dark, unbounded, out of range)
+shared uint lHist[64];
+shared uint lCur[64];
+shared uint lTotal;
+uint lightBucket(uint64_t list, uint i, vec3 eye, float range) {
+    U32 p = U32(list + uint64_t(i) * 160u);
+    vec3 pos = vec3(uintBitsToFloat(p.v[0]), uintBitsToFloat(p.v[1]), uintBitsToFloat(p.v[2]));
+    float invR = uintBitsToFloat(p.v[3]);
+    vec3 col = vec3(uintBitsToFloat(p.v[8]), uintBitsToFloat(p.v[9]), uintBitsToFloat(p.v[10]));
+    float bright = uintBitsToFloat(p.v[11]);
+    if (!(invR > 1e-4) || !(bright > 0.0) || !(max(col.r, max(col.g, col.b)) > 0.0) || any(isnan(pos)) || any(isinf(pos))) return 64u;
+    float d = max(distance(pos, eye) - 1.0 / invR, 0.0);
+    if (!(d < range)) return 64u;
+    return min(uint(sqrt(d / range) * 64.0), 63u);
+}
+
+shared uint sCost[64];
+void main() {
+    if (pc.pass_ == 6u) {   // each job's cost: the triangle-instances its draws ask for, in units of 64 (the module packs the static
+                            // decode's per-present shares by it); one workgroup per job, img[job] (saturating)
+        Job j = jobs[pc.jobBase + gl_WorkGroupID.x];
+        uint n = 1u;
+        if (j.kind != 0u) { n = j.maxDraws; if (j.kind == 2u) n = min(n, rd(j.countAddr)); }
+        uint c = 0u;
+        for (uint sub = gl_LocalInvocationIndex; sub < min(n, 65535u); sub += 64u) {
+            uint cnt = j.indexCount, ic = j.instanceCount;
+            if (j.kind != 0u) { const uint64_t a = j.argsAddr + uint64_t(sub) * j.argStride; cnt = rd(a); ic = rd(a + 4u); }
+            const uint x = (min(cnt / 3u, 1u << 22) + 63u) / 64u * min(max(ic, 1u), pc.maxInstances);
+            c = c > 0xFFFFFFFFu - x ? 0xFFFFFFFFu : c + x;
+        }
+        sCost[gl_LocalInvocationIndex] = c;
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            uint t = 0u;
+            for (uint k = 0u; k < 64u; k++) t = t > 0xFFFFFFFFu - sCost[k] ? 0xFFFFFFFFu : t + sCost[k];
+            img[pc.jobBase + gl_WorkGroupID.x] = t;
+        }
+        return;
+    }
+    if (pc.pass_ == 7u) {   // terrain coverage (the static decode's first present): one workgroup per job; each terrain cell writes its
+                            // scale into the grid texels it covers, the finest kept (atomicMin)
+        Job j = jobs[pc.jobBase + gl_WorkGroupID.x];
+        const uint64_t cov = covAddr();
+        if (j.mode != 2u || j.kind != 0u || j.heightIdx >= 4u || cov == 0ul) return;
+        for (uint ii = 0u; ii < min(j.instanceCount, 256u); ii++) {
+            const uint inst = j.firstInstance + ii;
+            if (inst >= j.instCap) break;
+            vec2 off; float scale, hm, ws, th;
+            if (!terrainCell(j, j.instAddr + uint64_t(inst) * 144u, off, scale, hm, ws, th)) continue;
+            const ivec2 a = clamp(ivec2(floor(off * float(kCovRes))), ivec2(0), ivec2(int(kCovRes) - 1));
+            const ivec2 b = clamp(ivec2(ceil((off + scale) * float(kCovRes))) - 1, a, ivec2(int(kCovRes) - 1));
+            const uint w = uint(b.x - a.x + 1), n = w * uint(b.y - a.y + 1), s = floatBitsToUint(scale);
+            for (uint t = gl_LocalInvocationIndex; t < n; t += 64u)
+                atomicMin(CovU32(cov).v[(j.heightIdx * kCovRes + uint(a.y) + t / w) * kCovRes + uint(a.x) + t % w], s);
+        }
+        return;
+    }
+    if (pc.pass_ == 5u) {   // one workgroup: up to maxInstances lights nearest the camera -> tri[4..] (indices), tri[0..2] counts
+        uint tid = gl_LocalInvocationIndex;
+        uint64_t list = uint64_t(pc.w2sOff) | (uint64_t(pc.remOff) << 32);
+        uint64_t cntA = uint64_t(pc.width) | (uint64_t(pc.height) << 32);
+        uint n = min(rd(cntA), pc.size);
+        vec3 eye = rd3(pc.camAddr + uint64_t(pc.eyeOff));
+        uint K = pc.maxInstances;
+        lHist[tid] = 0u; lCur[tid] = 0u;
+        barrier();
+        for (uint i = tid; i < n; i += 64u) { uint b = lightBucket(list, i, eye, pc.radius); if (b < 64u) atomicAdd(lHist[b], 1u); }
+        barrier();
+        if (tid == 0u) { uint acc = 0u; for (uint b = 0u; b < 64u; b++) { uint c = lHist[b]; lHist[b] = acc; acc += c; } lTotal = acc; }
+        barrier();
+        for (uint i = tid; i < n; i += 64u) {
+            uint b = lightBucket(list, i, eye, pc.radius);
+            if (b >= 64u || lHist[b] >= K) continue;
+            uint slot = lHist[b] + atomicAdd(lCur[b], 1u);
+            if (slot < K) tri[4u + slot] = uintBitsToFloat(i);
+        }
+        barrier();
+        if (tid == 0u) { tri[0] = uintBitsToFloat(min(lTotal, K)); tri[1] = uintBitsToFloat(lTotal); tri[2] = uintBitsToFloat(n); tri[3] = 0.0; }
+        return;
+    }
+    if (pc.pass_ == 4u) {   // probe, one thread per job (pc.size jobs): first vertex of its first instance -> tri[(job + 1) * 4]
+        uint jid = pc.jobBase + gl_GlobalInvocationID.x;
+        if (gl_GlobalInvocationID.x >= pc.size) return;
+        Job pj = jobs[jid];
+        uint o = (jid + 1u) * 4u;
+        tri[o] = 0.0; tri[o + 1u] = 0.0; tri[o + 2u] = 0.0; tri[o + 3u] = 0.0;
+        if (pj.mode != 0u || pj.kind != 0u || pj.instCap == 0u || pj.firstInstance >= pj.instCap) return;
+        gBad = false;
+        uint64_t la = arena(pj.pageSet, pj.primOffset);
+        uint idx = pj.indexed != 0u ? indexAt(pj, pj.firstIndex) : 0u;
+        uint64_t va = arena(pj.pageSet, pj.stride * uint(int(idx) + pj.vertexOffset));
+        if (gBad) return;
+        vec3 w = xform(pj.instAddr + uint64_t(pj.firstInstance) * 144u, xform(la, rd3(va)));
+        tri[o] = w.x; tri[o + 1u] = w.y; tri[o + 2u] = w.z; tri[o + 3u] = 1.0;
+        return;
+    }
+    Job j = jobs[pc.jobBase + gl_WorkGroupID.x];
+    // pass 3, static: the module hands out a job's work over several presents (its GPU time per present bounded): sub-draws from
+    // pc.height, instance slices pc.eyeOff .. + dispatch z of pc.remOff in all (dynamic decodes push 0: everything at once)
+    const bool part = pc.pass_ == 3u && pc.remOff != 0u;
+    uint sub = gl_WorkGroupID.y + (part ? pc.height : 0u);
+    const uint zSlice = gl_WorkGroupID.z + (part ? pc.eyeOff : 0u), zAll = part ? pc.remOff : gl_NumWorkGroups.z;
+    uint count = j.indexCount, firstIndex = j.firstIndex, firstInstance = j.firstInstance, instanceCount = j.instanceCount;
+    int vertexOffset = j.vertexOffset;
+    uint base = 0u, prim = j.primOffset, matRef = j.matRef;
+    if (j.kind != 0u) {
+        uint n = j.maxDraws;
+        if (j.kind == 2u) n = min(n, rd(j.countAddr));
+        if (sub >= n) return;
+        uint64_t a = j.argsAddr + uint64_t(sub) * j.argStride;
+        if (j.indexed != 0u) {   // VkDrawIndexedIndirectCommand {indexCount, instanceCount, firstIndex, vertexOffset, firstInstance}
+            count = rd(a); instanceCount = rd(a + 4u); firstIndex = rd(a + 8u); vertexOffset = int(rd(a + 12u)); firstInstance = rd(a + 16u);
+        } else {                 // VkDrawIndirectCommand {vertexCount, instanceCount, firstVertex, firstInstance}
+            count = rd(a); instanceCount = rd(a + 4u); vertexOffset = int(rd(a + 8u)); firstInstance = rd(a + 12u);
+        }
+        if (j.metaAddr != 0ul) {   // GPU-driven: gpuDrawMeta[drawIndexOffset + gl_DrawID] = {material, prim, vertexBase, pad}
+            if (j.drawIndexOffset + sub >= j.metaCap) return;
+            uint64_t m = j.metaAddr + uint64_t(j.drawIndexOffset + sub) * 16u;
+            matRef = rd(m);
+            prim = rd(m + 4u);
+            base = rd(m + 8u);
+        }
+    } else if (sub > 0u) return;
+    if (gl_LocalInvocationIndex == 0u && pc.pass_ == 0u) atomicAdd(stats[2], count / 3u * instanceCount);
+    instanceCount = min(instanceCount, pc.maxInstances);
+    // the static decode spreads a draw's instances over the dispatch's z workgroups (instance z, z + depth, ...): one workgroup
+    // walking a forest draw's thousands of instances, two barriers each, took 160-240 ms of one present (a frame hitch)
+    if (zSlice >= max(instanceCount, 1u)) return;
+    if (pc.pass_ == 3u && (j.pad2 & 512u) != 0u && j.pad3 != 0xFFFFFFFFu) return;   // selected, not drawn this frame, kept: the module copies its last triangles
+    if (pc.pass_ == 3u && (j.pad2 & 256u) != 0u && j.pad3 != 0xFFFFFFFFu) {   // selected but not drawn this frame: degenerate triangles (layout kept)
+        uint n = (count / 3u) * instanceCount;
+        for (uint t = gl_LocalInvocationIndex; t < n; t += 64u) {
+            uint i = j.pad3 + t;
+            if (i >= pc.size) break;
+            for (uint k = 0u; k < 12u; k++) tri[i * 12u + k] = 0.0;
+        }
+        return;
+    }
+    uint64_t localAddr = j.mode == 0u ? arena(j.pageSet, prim) : j.primAddr;   // primitive record: localTrans first
+    if (gBad) return;
+    uint opaqueBit = 0u;   // record category bit 7: opaque to shadow rays (static scene, classified)
+    if (pc.pass_ == 3u && j.pad3 == 0xFFFFFFFFu && stats[5] == 1u) {
+        if (gl_LocalInvocationIndex == 0u) {
+            const uint why = drawOpacity(j, matRef);
+            sOpaque = why == 7u ? 128u : 0u;
+            if (zSlice == 0u) atomicAdd(bb[why], min(count / 3u, 1u << 22) * min(instanceCount, 65536u));   // (the static decode's statistics: bb is unused there)
+        }
+        barrier();
+        opaqueBit = sOpaque;
+    }
+    // vehicle flexmeshes (bindless direct draws, 48-byte vertices): the material's part table (customDataOffets[2]);
+    // a vertex's part is customData >> 16 (vertexIA: texCoord2 at byte 44)
+    uint partTable = 0u;
+    uint uvOff = 24u;   // uv0; uv1 (texCoords.zw, 48-byte vertices) when the layer's palette (else base colour) map uses UV1
+    if (pc.pass_ == 3u && j.mode == 0u && j.kind == 0u && j.matAddr != 0ul && j.stride == 48u) {
+        partTable = rd(j.matAddr + 72u);
+        uint lflags = rd(j.matAddr + 80u + 60u), used = rd(j.matAddr + 80u + 160u);
+        if ((used & (1u << 9)) != 0u ? (lflags & (1u << 7)) != 0u : (lflags & 1u) != 0u) uvOff = 32u;
+    }
+    // a layered material (Job::pad2 bits 20-21: layers - 1, from its fragment shader; version 1.5): the hits blend its layers 1-3
+    // over layer 0, whose maps mostly read the second UV set (dirt, wear, moss over a tiling base: 38 of 42 layered materials
+    // in the West Coast level and the shared shapes). Its triangles keep that set in [9..11] (category bit 3) and the layer
+    // count in [8] (bindless: the paint data's place, unused then) or [1]'s low bits (classic: no emissive factor there; the
+    // material address stays whole for kernels built before). Not road decals ([9..11] their own), vehicle flexmeshes (paint
+    // data) or version 0
+    const uint layers1 = (j.pad2 >> 20) & 3u;
+    const bool layered = pc.pass_ == 3u && layers1 != 0u && (j.pad2 & (1u << 16)) == 0u && j.posFormat != 2u && partTable == 0u
+        && (j.mode == 0u || (j.mode == 1u && matRef == 0xFFFFFFFEu));
+    // bounded work whatever the (GPU-written, possibly stale) draw arguments say: no dispatch may run unbounded
+    uint tris = min(count / 3u, 1u << 22);
+    instanceCount = min(instanceCount, 65536u);
+    for (uint ii = zSlice; ii < instanceCount; ii += zAll) {
+        uint inst = firstInstance + ii;
+        if (j.compactAddr != 0ul) {
+            if (inst >= j.compactCap) break;
+            inst = rd(j.compactAddr + uint64_t(inst) * 4u) & 0xFFFFFFu;
+        }
+        if (j.mode != 1u && inst >= j.instCap) continue;
+        if (pc.pass_ == 3u && pc.width != 0u && j.pad3 == 0xFFFFFFFFu && j.mode == 0u) {   // static: one copy per (sub-mesh, instance)
+            if (gl_LocalInvocationIndex == 0u)
+                sClaim = claimKey((uint64_t(prim ^ (firstIndex * 0x9E3779B1u) ^ (count * 0x85EBCA77u)) << 32)
+                    | uint64_t(inst) | (1ul << 63), pc.width) ? 1u : 0u;   // (mesh range in the key: LODs stay apart)
+            barrier();
+            bool mine = sClaim != 0u;
+            barrier();
+            if (!mine) continue;
+        }
+        uint64_t instMat = j.mode == 1u ? j.objAddr : j.instAddr + uint64_t(inst) * 144u;
+        mat4 xf = loadXf(instMat) * loadXf(localAddr);   // primitive (local) then instance transform, once per instance
+        // geometry the game draws but hides is not in the scene (its triangles: degenerate): the pixel shader multiplies the
+        // opacity by the instance's visibility (InstanceData +76) and the primitive's (cspPrimitiveBuffer_t.primVisibility,
+        // +84); the first-person driver, for one, is drawn with primVisibility 0 around the camera
+        const bool hiddenInst = j.mode == 0u && !(uintBitsToFloat(rd(instMat + 76u)) * uintBitsToFloat(rd(localAddr + 84u)) >= 0.5);
+        // a road decal's distance fade ([11], half2: end, start), where its material has MaterialFlagInstanceDistFade: the game's
+        // vertex shader multiplies the corners' visibility by 1 - saturate((distance - start) / (end - start)) from the camera,
+        // cspInstance.distanceFadeParams (+96) x the frame's detailAdjust (the kernels apply both). Taken whole, overlays the
+        // game fades out a few tens of metres away (asphalt variation, tyre marks, near black) lay dark over the road in the
+        // traced scene, the concrete under them only showing in gaps
+        uint decalFade = 0u;
+        if (j.mode == 1u && j.posFormat == 2u && j.objAddr != 0ul && j.matAddr != 0ul) {
+            const uint mf = (j.pad2 & (1u << 16)) != 0u ? rd(j.matAddr + 80u) : rd(j.matAddr);   // (MaterialUniforms flags; version 0 at +80)
+            const vec2 f = vec2(uintBitsToFloat(rd(j.objAddr + 96u)), uintBitsToFloat(rd(j.objAddr + 100u)));
+            if ((mf & 0x10u) != 0u && f.x > f.y && f.x > 0.0 && f.x < 60000.0 && f.y > -60000.0) decalFade = packHalf2x16(f);   // (half range)
+        }
+        // terrain cell of this instance (instancesBuffer[inst].terrainCellIndex at +108; TerrainCellData is 32 bytes)
+        vec2 cellOffset = vec2(0.0); float cellScale = 1.0, hmSize = 1.0, worldScale = 1.0, terrainHeight = 1.0;
+        if (j.mode == 2u) {   // (the same for the whole group: one instance per iteration)
+            if (part && gl_LocalInvocationIndex == 0u) atomicAdd(terr[0], 1u);   // (part: the static decode, whose counter has terr[])
+            if (!terrainCell(j, instMat, cellOffset, cellScale, hmSize, worldScale, terrainHeight)) {
+                if (part && gl_LocalInvocationIndex == 0u) atomicAdd(terr[1], 1u);
+                continue;
+            }
+            if (part && pc.width != 0u) {   // one copy per cell, whichever views drew it: their instance numbers are their own (per-view
+                                            // copies), so the cell itself is the key (terrain, scale, offset)
+                if (gl_LocalInvocationIndex == 0u)
+                    sClaim = claimKey((1ul << 63) | (uint64_t((0x5A000000u | (j.heightIdx << 20)) ^ floatBitsToUint(cellScale)) << 32)
+                        | uint64_t((uint(clamp(cellOffset.x, 0.0, 1.0) * 65535.0 + 0.5) << 16) | uint(clamp(cellOffset.y, 0.0, 1.0) * 65535.0 + 0.5)),
+                        pc.width) ? 1u : 0u;
+                barrier();
+                bool mine = sClaim != 0u;
+                barrier();
+                if (!mine) continue;
+            }
+            if (part && gl_LocalInvocationIndex == 0u) atomicAdd(terr[3], 1u);   // (cells kept: one per distinct cell)
+        }
+        const uint64_t cov = part && j.mode == 2u && j.heightIdx < 4u ? covAddr() : 0ul;
+        for (uint t = gl_LocalInvocationIndex * pc.triStep; t < tris; t += 64u * pc.triStep) {
+            vec3 tw[3];
+            uint uvs[3] = uint[3](0u, 0u, 0u);
+            uint uv1s[3] = uint[3](0u, 0u, 0u);   // (a layered material: the second UV set; texCoords.zw, else the first again)
+            uint nrm[3] = uint[3](0u, 0u, 0u);
+            uint dvis = 0u;   // (a road decal: its corners' visibility, normalVisibilityPacked.a, a byte each)
+            uint custom0 = 0u;
+            vec3 vcolSum = vec3(0.0);   // vertex colours (48-byte bindless vertices, byte 40: VertexIaMeshExtraPacked.color)
+            uint holes = 0u;   // terrain vertices in a hole
+            vec2 tsum = vec2(0.0);   // terrain: the triangle's terrain-space corners summed (its centroid for the coverage test)
+            gBad = false;
+            for (uint k = 0u; k < (pc.pass_ >= 2u ? 3u : 1u); k++) {
+                uint vtx = j.indexed != 0u ? base + uint(int(indexAt(j, firstIndex + t * 3u + k)) + vertexOffset) : uint(vertexOffset) + t * 3u + k;
+                vec3 w;
+                if (j.mode == 0u) {
+                    uint64_t va = arena(j.pageSet, j.stride * vtx);
+                    w = (xf * vec4(rd3(va), 1.0)).xyz;
+                    if (pc.pass_ == 3u) uvs[k] = packHalf2x16(vec2(uintBitsToFloat(rd(va + uvOff)), uintBitsToFloat(rd(va + uvOff + 4u))));   // (both packed layouts)
+                    if (layered) uv1s[k] = j.stride == 48u ? packHalf2x16(vec2(uintBitsToFloat(rd(va + 32u)), uintBitsToFloat(rd(va + 36u)))) : uvs[k];   // (32 B: texCoord0.xyxy)
+                    if (k == 0u && partTable != 0u) custom0 = rd(va + 44u);
+                    if (pc.pass_ == 3u && j.stride == 48u) { uint vc = rd(va + 40u); vcolSum += vec3(float(vc & 255u), float((vc >> 8) & 255u), float((vc >> 16) & 255u)); }
+                    if (pc.pass_ == 3u) { uint pn = rd(va + 16u); if (pn != 0u) nrm[k] = packNormal(mat3(xf) * unpackNormal(pn)); }   // vertex normal (both packed layouts)
+                } else {
+                    vec3 p = fetchPos(j, vtx);
+                    if (pc.pass_ == 3u && j.mode == 1u && j.nrmFormat != 0u) {   // classic vertex normal
+                        vec3 nl = fetchNormal(j, vtx);
+                        if (dot(nl, nl) > 1e-6 && all(lessThan(abs(nl), vec3(2.0)))) nrm[k] = packNormal(mat3(xf) * nl);
+                        if (j.posFormat == 2u) dvis |= (rd(j.nrmAddr + uint64_t(vtx) * j.nrmStride + j.nrmOffset) >> 24) << (8u * k);
+                    }
+                    if (pc.pass_ == 3u && j.uvFormat != 0u) {   // classic UV
+                        uint64_t ua = j.uvAddr + uint64_t(vtx) * j.uvStride + j.uvOffset;
+                        if (j.uvFormat == 1u || j.uvFormat == 4u) uvs[k] = packHalf2x16(vec2(uintBitsToFloat(rd(ua)), uintBitsToFloat(rd(ua + 4u))));
+                        else { uint w = rd(ua); uvs[k] = (ua & 2u) != 0u ? (w >> 16) | (rd(ua + 4u) << 16) : w; }   // half2 (either form)
+                        if (layered) uv1s[k] = j.uvFormat == 4u ? packHalf2x16(vec2(uintBitsToFloat(rd(ua + 8u)), uintBitsToFloat(rd(ua + 12u)))) : uvs[k];
+                    }
+                    if (j.mode == 2u) {   // terrain.h.hlsl calculateTerrainVertexPos
+                        vec3 tp = p * cellScale + vec3(cellOffset, 0.0);
+                        tsum += tp.xy;
+                        vec2 uv = clamp((tp.xy * hmSize + 0.5) / hmSize, 0.0, 1.0);
+                        if (pc.pass_ == 3u) uvs[k] = packHalf2x16(uv);   // terrain base colour map UV
+                        ivec2 tc = min(ivec2(uv * hmSize), ivec2(int(hmSize) - 1));
+                        float hgt = texelFetch(heightMaps[nonuniformEXT(j.heightIdx)], tc, 0).r * (65535.0 / 65536.0);
+                        // a terrain hole (the material's empty layer; the fragment shader discards it): city ground, roads and
+                        // tunnels are other meshes there, the terrain must not cover them
+                        if (j.pad5 != 0u && texelFetch(heightMaps[nonuniformEXT(8u + j.heightIdx)], tc, 0).r > 0.999) holes++;
+                        tp.z += hgt;
+                        p = tp * vec3(worldScale, worldScale, terrainHeight);
+                        if (pc.pass_ == 3u) {   // vertex normal from the heightmap's central differences (texel step 1 / hmSize)
+                            int mx = int(hmSize) - 1;
+                            float hl = texelFetch(heightMaps[nonuniformEXT(j.heightIdx)], ivec2(max(tc.x - 1, 0), tc.y), 0).r;
+                            float hr = texelFetch(heightMaps[nonuniformEXT(j.heightIdx)], ivec2(min(tc.x + 1, mx), tc.y), 0).r;
+                            float hd = texelFetch(heightMaps[nonuniformEXT(j.heightIdx)], ivec2(tc.x, max(tc.y - 1, 0)), 0).r;
+                            float hu = texelFetch(heightMaps[nonuniformEXT(j.heightIdx)], ivec2(tc.x, min(tc.y + 1, mx)), 0).r;
+                            float step2 = 2.0 / hmSize * worldScale;
+                            vec3 nl = vec3(-(hr - hl) * terrainHeight / step2, -(hu - hd) * terrainHeight / step2, 1.0);
+                            if (all(lessThan(abs(nl), vec3(1e4)))) nrm[k] = packNormal(mat3(xf) * nl);
+                        }
+                    }
+                    w = (xf * vec4(p, 1.0)).xyz;
+                }
+                tw[k] = w;
+            }
+            // terrain a finer cell covers (another view drew this ground in more detail): that cell's triangles stand for it
+            if (cov != 0ul && floatBitsToUint(cellScale) > CovU32(cov).v[covIndex(j.heightIdx, tsum / 3.0)]) { atomicAdd(terr[2], 1u); continue; }
+            if (pc.pass_ >= 2u) {
+                bool bad = gBad || holes >= 2u || any(isnan(tw[0] + tw[1] + tw[2])) || any(greaterThan(abs(tw[0]), vec3(1e6))) || any(greaterThan(abs(tw[1]), vec3(1e6)))
+                        || any(greaterThan(abs(tw[2]), vec3(1e6)));
+                if (hiddenInst) bad = true;
+                if (!bad && j.mode == 0u && j.kind == 0u && j.stride == 48u) {   // a vehicle flexmesh triangle longer than any car part: a
+                    // wreck's broken nodes flung far stretch triangles across the sky (one overhead shadowed the whole street;
+                    // with the grille's alpha texture it threw a grid of oval shadows over everything after a crash)
+                    const float e = max(max(distance(tw[0], tw[1]), distance(tw[1], tw[2])), distance(tw[2], tw[0]));
+                    if (!(e < 24.0)) bad = true;
+                }
+                if (partTable != 0u && !bad) {   // a vehicle part the game hides (diffColors[3].a = 0: the driver in the first-person view,
+                    uint64_t vp = arenaSafe(j.pageSet, partTable + (custom0 >> 16) * 48u);   // parts switched off): not in the scene
+                    if (vp != 0ul && (rd(vp + 12u) >> 24) == 0u) bad = true;
+                }
+                if (bad && pc.pass_ == 2u) continue;
+                if (bad) { tw[0] = vec3(0.0); tw[1] = vec3(0.0); tw[2] = vec3(0.0); }   // pass 3: keep the count exact (degenerate)
+                if (pc.pass_ == 2u) raster(j, tw[0], tw[1], tw[2]);
+                else {   // pass 3: append to the triangle soup (capacity in pc.size); fixed slots when the job has a base (pad3)
+                    if (j.pad3 == 0xFFFFFFFFu && pc.radius > 0.0 && !bad) {   // static scene: only around the camera
+                        vec3 cmin = min(tw[0], min(tw[1], tw[2])), cmax = max(tw[0], max(tw[1], tw[2]));
+                        vec3 dd = max(max(cmin - pc.camPos, pc.camPos - cmax), vec3(0.0));
+                        if (dot(dd, dd) > pc.radius * pc.radius) continue;
+                    }
+                    if (bad && j.pad3 == 0xFFFFFFFFu) continue;
+                    uint i = j.pad3 != 0xFFFFFFFFu ? j.pad3 + ii * tris + t : atomicAdd(stats[3], 1u);
+                    if (i < pc.size) {
+                        for (uint k = 0u; k < 3u; k++) {
+                            tri[i * 12u + k * 4u] = tw[k].x; tri[i * 12u + k * 4u + 1u] = tw[k].y; tri[i * 12u + k * 4u + 2u] = tw[k].z;
+                            tri[i * 12u + k * 4u + 3u] = uintBitsToFloat(bad ? 0u : nrm[k]);
+                        }
+                        // [1] low 24 bits: emissive factor (RGB8, the vehicle part's lights on/off; white otherwise)
+                        uint emisFactor = 0xFFFFFFu;
+                        const uint ro = i * 12u;
+                        triRec[ro] = matRef;
+                        triRec[ro + 2u] = uvs[0]; triRec[ro + 3u] = uvs[1]; triRec[ro + 4u] = uvs[2];
+                        if (j.mode == 0u) {   // [5..7]: the instance colours 0..2 (palette / instance base colour), or the vehicle part's own;
+                                              // [8..11]: the paint data (per palette channel RGBA8: roughness, metallic, clear coat, its roughness)
+                            uint c0 = rd(instMat + 112u), c1 = rd(instMat + 116u), c2 = rd(instMat + 120u);
+                            uint p0 = rd(instMat + 128u), p1 = rd(instMat + 132u), p2 = rd(instMat + 136u), p3 = rd(instMat + 140u);
+                            if (partTable != 0u) {
+                                uint64_t vp = arenaSafe(j.pageSet, partTable + (custom0 >> 16) * 48u);   // VehiclePart (48 B)
+                                if (vp != 0ul) {
+                                    uint d0 = rd(vp);
+                                    if ((d0 >> 24) != 0u) {   // useMeshData: diffColors[0].a > 0 -> colours and paintDataPacked of the part
+                                        c0 = d0; c1 = rd(vp + 4u); c2 = rd(vp + 8u);
+                                        p0 = rd(vp + 16u); p1 = rd(vp + 20u); p2 = rd(vp + 24u); p3 = 0u;
+                                    }
+                                    emisFactor = rd(vp + 36u) & 0xFFFFFFu;                                   // emissiveFactorPacked
+                                }
+                            }
+                            triRec[ro + 5u] = c0; triRec[ro + 6u] = c1; triRec[ro + 7u] = c2;
+                            if (layered) { p0 = layers1; p1 = uv1s[0]; p2 = uv1s[1]; p3 = uv1s[2]; }
+                            triRec[ro + 8u] = p0; triRec[ro + 9u] = p1; triRec[ro + 10u] = p2; triRec[ro + 11u] = p3;
+                        }
+                        else {
+                            triRec[ro + 5u] = uint(j.matAddr); triRec[ro + 6u] = j.mode == 2u ? (j.pad5 >> 8) : uint(j.matAddr >> 32); triRec[ro + 7u] = j.texBase;   // (terrain: [6] = hole map slot + 1)
+                            // ([8] classic: the object's cspInstance.instanceColors[0], at +112: road markings' paint colour)
+                            // ([9] a road decal: its corners' visibility, a byte each, bit 24 set: the game multiplies it into the opacity)
+                            triRec[ro + 8u] = j.mode == 1u && j.objAddr != 0ul ? rd(j.objAddr + 112u) : 0u;
+                            triRec[ro + 9u] = j.mode == 1u && j.posFormat == 2u && j.nrmFormat != 0u ? dvis | (1u << 24) : 0u;
+                            uint decalOrd = 0u;   // (a road decal: its place in the recorded order + 1, the module's: larger on top)
+                            if (j.mode == 1u && j.posFormat == 2u) {
+                                decalOrd = j.drawIndexOffset + 1u;
+                                // bit 30, narrow (a marking: lane line, dash, under 35 cm across; the kernels put these over the rest):
+                                // the metres one unit of the piece's texture spans along its shorter axis, from this triangle's UV
+                                // mapping, the same in every triangle of the piece. Each triangle's own least height marked the thin
+                                // triangles of wide pieces cut short on curves: asphalt over the markings in triangles, facets
+                                const vec2 u0 = unpackHalf2x16(uvs[0]), d1 = unpackHalf2x16(uvs[1]) - u0, d2 = unpackHalf2x16(uvs[2]) - u0;
+                                const vec3 e1 = tw[1] - tw[0], e2 = tw[2] - tw[0];
+                                const float det = d1.x * d2.y - d2.x * d1.y;
+                                if (abs(det) > 1e-8) {
+                                    const float pu = length(e1 * d2.y - e2 * d1.y), pv = length(e2 * d1.x - e1 * d2.x);   // (x |det|)
+                                    if (min(pu, pv) < 0.35 * abs(det)) decalOrd |= 1u << 30;
+                                }
+                            }
+                            triRec[ro + 10u] = decalOrd;
+                            triRec[ro + 11u] = decalFade;
+                            if (layered) {   // ([1] low bits: the layer count, classic hits read no emissive factor there)
+                                emisFactor = 0xFFFFF0u | layers1;
+                                triRec[ro + 9u] = uv1s[0]; triRec[ro + 10u] = uv1s[1]; triRec[ro + 11u] = uv1s[2];
+                            }
+                        }
+                        // the triangle's mean vertex colour in place of the emissive factor where no vehicle part sets that (category bit 5)
+                        uint vcolBit = 0u;
+                        if (j.mode == 0u && j.stride == 48u && partTable == 0u) {
+                            uvec3 m = uvec3(clamp(vcolSum / 3.0 + 0.5, 0.0, 255.0));
+                            emisFactor = m.x | (m.y << 8) | (m.z << 16); vcolBit = 32u;
+                        }
+                        // (category bit 3: a layered material, its second UV set in [9..11]; bit 4: version 0 material, Job::pad2 bit 16;
+                        // bit 6: a road decal (packed 21-bit positions): road markings floating a few cm over the road; they block no
+                        // light and are looked through where clear)
+                        triRec[ro + 1u] = emisFactor | ((j.category | (layered ? 8u : 0u) | ((j.pad2 >> 12) & 16u) | vcolBit | (j.posFormat == 2u ? 64u : 0u) | opaqueBit) << 24);
+                    }
+                }
+            } else if (!gBad) emit(j, tw[0]);
+        }
+    }
+}

@@ -1,0 +1,115 @@
+#version 460
+// Z12RAYS RT module: the static scene's own culling of BeamNG's GPU-driven geometry (static shapes and forest items).
+//
+// The game culls its persistent instance registry once per view (main camera, each shadow cascade, each reflection cube
+// face) into a few culling output buffers that the views take turns with, so after a frame those buffers hold only the
+// views that wrote them last: instances only an earlier view drew (trees off screen toward the sun, objects behind the
+// camera) are not in them. This pass culls the same registry once more for Z12RAYS: every instance within a sphere around the
+// camera, no frustum, one level of detail chosen by distance as the game chooses it, written in the game's own output
+// layout into Z12RAYS's mirror buffers. The static decode then reads the mirrors in place of the game's outputs.
+//
+// Pass 0 clears the per-group counts and per-batch draw counts; pass 1 places each instance in its LOD group's record
+// slice; pass 2 compacts the draw commands of groups with instances into their material batch's slice. All inputs are
+// read through device addresses; every index is bounds-checked against the buffer sizes (the GPU-written counts and the
+// game's registry may be in flux: nothing may run unbounded or touch memory outside a buffer).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+// written by the module (modules/rt/cull.cpp: CullArgs), read through pc.args
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Args {
+    uint64_t cullData, shapeInfos, lodGroups, groupStaticBase, drawCmds, drawMeta, batchFirstCmd, views;   // game inputs; views: Z12RAYS's copies of the views' constants
+    uint64_t records, cmds, meta, batchCount, groupWrite;                                                  // Z12RAYS's outputs (mirrors) and scratch
+    float eyeX, eyeY, eyeZ, radius;                     // (scalars: no vec3 padding to mirror on the C++ side)
+    uint instanceCap, shapeCap, groupCap, cmdCap;       // element counts of the input buffers
+    uint batchCap, recordCap, outCmdCap, viewCount;     // of the outputs; views copied
+    uint offInstances, offGroups, offCmds, offBatches;  // GpuCullView member offsets (bytes)
+    uint offDistAdjust, offShadowPass, offCamPos, viewEye;   // viewEye: cull around the main view's camera (the module has no eye yet)
+    uint offPixelSize, pad0, pad1, pad2;
+} args;
+
+layout(push_constant) uniform PC { uint64_t argsAddr; uint pass_; uint pad; } pc;
+
+uint ld(uint64_t base, uint i) { return U32(base + uint64_t(i) * 4u).v[0]; }
+void st(uint64_t base, uint i, uint v) { U32(base + uint64_t(i) * 4u).v[0] = v; }
+float ldf(uint64_t base, uint i) { return uintBitsToFloat(ld(base, i)); }
+
+// the main camera's view among the copies: of the views that are not shadow views, the one with the finest level of detail
+// (reflection cube faces draw coarser), else the first view
+uint64_t mainView(Args a) {
+    uint64_t best = a.views;
+    float bestScale = 3.4e38;
+    for (uint v = 0u; v < min(a.viewCount, 32u); v++) {
+        const uint64_t p = a.views + uint64_t(v) * 512u;
+        const float scale = ldf(p, a.offDistAdjust / 4u);
+        if (ld(p, a.offShadowPass / 4u) == 0u && scale > 0.0 && scale < bestScale) { bestScale = scale; best = p; }
+    }
+    return best;
+}
+
+void main() {
+    Args a = Args(pc.argsAddr);
+    if (a.viewCount == 0u) return;
+    const uint64_t view = mainView(a);
+    const uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;   // (2D dispatch past 65535 groups)
+    const vec3 eye = a.viewEye != 0u ? vec3(ldf(view, a.offCamPos / 4u), ldf(view, a.offCamPos / 4u + 1u), ldf(view, a.offCamPos / 4u + 2u)) : vec3(a.eyeX, a.eyeY, a.eyeZ);
+    if (pc.pass_ == 0u) {
+        if (i < min(ld(view, a.offGroups / 4u), a.groupCap)) st(a.groupWrite, i, 0u);
+        if (i < min(ld(view, a.offBatches / 4u), a.batchCap)) st(a.batchCount, i, 0u);
+        return;
+    }
+    if (pc.pass_ == 1u) {
+        if (i >= min(ld(view, a.offInstances / 4u), a.instanceCap)) return;
+        // GpuInstanceCullData (32 B): boundsMin, shapeInfoIndex, boundsMax, scaleInv
+        const uint64_t cd = a.cullData + uint64_t(i) * 32u;
+        const vec3 bmin = vec3(ldf(cd, 0u), ldf(cd, 1u), ldf(cd, 2u)), bmax = vec3(ldf(cd, 4u), ldf(cd, 5u), ldf(cd, 6u));
+        const uint shapeIdx = ld(cd, 3u);
+        const float scaleInv = ldf(cd, 7u);
+        if (shapeIdx >= a.shapeCap || any(isnan(bmin + bmax))) return;
+        // GpuShapeInfo (48 B): firstGroup, groupCount, isForest, lodMaxDistNormalized, aabbRadius, ...
+        const uint64_t sh = a.shapeInfos + uint64_t(shapeIdx) * 48u;
+        const uint firstGroup = ld(sh, 0u), groupCount = ld(sh, 1u), isForest = ld(sh, 2u);
+        const float aabbRadius = ldf(sh, 4u), pixelDistScale = ldf(sh, 7u);
+        // the shape's last level of detail, and the main view's size cut (shapes smaller than its smallest pixel size are not drawn)
+        const float pixelSize = ldf(view, a.offPixelSize / 4u);
+        const float lodMax = pixelSize > 0.0 ? min(ldf(sh, 3u), pixelDistScale / pixelSize) : ldf(sh, 3u);
+        // distance as the game measures it: forest items from their bounds' centre less the shape radius, others to the box
+        const float distReal = isForest != 0u ? length((bmin + bmax) * 0.5 - eye) - aabbRadius
+                                              : length(max(max(bmin - eye, eye - bmax), vec3(0.0)));
+        if (distReal > a.radius) return;
+        const float dist = max(distReal, 0.0) * scaleInv * uintBitsToFloat(ld(view, a.offDistAdjust / 4u));
+        if (!(dist <= lodMax)) return;   // (the main view would not draw it at this distance either)
+        for (uint g = firstGroup; g < firstGroup + min(groupCount, 64u) && g < a.groupCap; g++) {
+            // GpuLodGroup (16 B): lodNear, lodFar, lodFadeSpan; the most detailed band that holds the distance (as a shadow view)
+            const uint64_t lg = a.lodGroups + uint64_t(g) * 16u;
+            if (dist < ldf(lg, 0u) || dist > ldf(lg, 1u)) continue;
+            const uint slot = atomicAdd(U32(a.groupWrite + uint64_t(g) * 4u).v[0], 1u);
+            const uint at = ld(a.groupStaticBase, g) + slot;
+            if (at < a.recordCap) st(a.records, at, (i & 0x00FFFFFFu) | 0xFF000000u);   // (record: instance index, crossfade alpha 1)
+            return;
+        }
+        return;
+    }
+    if (pc.pass_ == 2u) {
+        if (i >= min(ld(view, a.offCmds / 4u), a.cmdCap)) return;
+        // GpuDrawCmd (40 B): instanceBase, drawIndex, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance,
+        // groupId, materialBatchId, pad
+        const uint64_t c = a.drawCmds + uint64_t(i) * 40u;
+        const uint groupId = ld(c, 7u), batch = ld(c, 8u);
+        if (groupId >= a.groupCap || batch >= a.batchCap) return;
+        const uint n = ld(a.groupWrite, groupId);
+        if (n == 0u) return;
+        const uint slot = atomicAdd(U32(a.batchCount + uint64_t(batch) * 4u).v[0], 1u);
+        const uint outIdx = ld(a.batchFirstCmd, batch) + slot;
+        if (outIdx >= a.outCmdCap) return;
+        const uint first = ld(a.groupStaticBase, groupId);
+        const uint64_t o = a.cmds + uint64_t(outIdx) * 40u;
+        st(o, 0u, first); st(o, 1u, outIdx); st(o, 2u, ld(c, 2u)); st(o, 3u, n); st(o, 4u, ld(c, 4u));
+        st(o, 5u, ld(c, 5u)); st(o, 6u, first); st(o, 7u, groupId); st(o, 8u, batch); st(o, 9u, 0u);
+        // GpuDrawMeta (16 B), compacted in lockstep
+        const uint64_t m = a.drawMeta + uint64_t(i) * 16u, mo = a.meta + uint64_t(outIdx) * 16u;
+        for (uint k = 0u; k < 4u; k++) st(mo, k, ld(m, k));
+    }
+}

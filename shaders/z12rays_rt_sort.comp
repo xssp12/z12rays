@@ -1,0 +1,77 @@
+#version 460
+// Z12RAYS RT module: the static scene's triangles sorted by place (a counting sort over a 256 x 256 grid around the plan's eye, cells
+// in Morton order), between the static decode and the BLAS build.
+//
+// The static BLAS is built in pieces (one per present: a whole build stalled the game's frame), each a range of the triangle
+// soup. The decode appends triangles in the order of the game's draws (by material, not by place), so every piece spanned
+// the whole scene and every ray walked all of them: one BLAS instead of 8 such pieces measured 2.2 ms a frame less (forest
+// day) and 3 ms (Chinatown night: lamp shadow rays 4.8 -> 2.2 ms). Sorted, consecutive ranges are compact areas.
+//
+// Triangles opaque to shadow rays (the decode's classification) come first: the module builds their pieces as opaque instances.
+// pass 0: count the triangles per cell (the module clears the counts); pass 1: exclusive scan of the counts into cursors (one
+// group); pass 2: each triangle to its cell's next slot, its 48 B of positions and its 48 B record. Every index is bounded.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t srcTris, srcRecs, dstTris, dstRecs, cells;   // cells: 131072 counts, then 131072 cursors
+    uint64_t opaqueOut;                                   // where pass 1 writes how many triangles are opaque to shadow rays
+    uint count, pass_; float eyeX, eyeY, invCell, split, pad1, pad2;   // split > 0: opaque triangles first (their own pieces)
+} pc;
+
+const uint kCells = 65536u;   // 256 x 256 (~12 m cells over the 1500 m radius: the triangles crowd near the camera)
+const uint kBuckets = 131072u;   // the cells twice: triangles opaque to shadow rays first (record category bit 7), then the rest
+
+uint spread8(uint x) {   // 8 bits -> every other bit
+    x = (x | (x << 4)) & 0x0F0Fu;
+    x = (x | (x << 2)) & 0x3333u;
+    x = (x | (x << 1)) & 0x5555u;
+    return x;
+}
+
+uint cellOf(uint i) {
+    V4 t = V4(pc.srcTris);
+    const vec3 a = uintBitsToFloat(t.v[i * 3u].xyz), b = uintBitsToFloat(t.v[i * 3u + 1u].xyz), c = uintBitsToFloat(t.v[i * 3u + 2u].xyz);
+    const vec2 m = ((a.xy + b.xy + c.xy) * (1.0 / 3.0) - vec2(pc.eyeX, pc.eyeY)) * pc.invCell + 128.0;
+    if (any(isnan(m)) || any(isinf(m))) return 0u;
+    const uvec2 q = uvec2(clamp(m, vec2(0.0), vec2(255.0)));
+    return spread8(q.x) | (spread8(q.y) << 1);
+}
+uint bucketOf(uint i) { return cellOf(i) + (pc.split > 0.0 && (U32(pc.srcRecs).v[i * 12u + 1u] >> 31) != 0u ? 0u : kCells); }
+
+shared uint sSum[256];
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u);
+    U32 cells = U32(pc.cells);
+    if (pc.pass_ == 0u) {
+        if (i < pc.count) atomicAdd(cells.v[bucketOf(i)], 1u);
+        return;
+    }
+    if (pc.pass_ == 1u) {   // one group: 512 buckets a thread
+        const uint tid = gl_LocalInvocationID.x;
+        uint local = 0u;
+        for (uint k = 0u; k < 512u; k++) local += cells.v[tid * 512u + k];
+        sSum[tid] = local;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1u) {   // inclusive scan (Hillis-Steele)
+            const uint v = tid >= off ? sSum[tid - off] : 0u;
+            barrier();
+            sSum[tid] += v;
+            barrier();
+        }
+        uint run = sSum[tid] - local;
+        if (tid == kCells / 512u) U32(pc.opaqueOut).v[0] = run;   // (the first see-through bucket's start: the opaque count)
+        for (uint k = 0u; k < 512u; k++) { const uint n = cells.v[tid * 512u + k]; cells.v[kBuckets + tid * 512u + k] = run; run += n; }
+        return;
+    }
+    if (i >= pc.count) return;
+    const uint dst = atomicAdd(cells.v[kBuckets + bucketOf(i)], 1u);
+    if (dst >= pc.count) return;
+    V4 st = V4(pc.srcTris), sr = V4(pc.srcRecs), dt = V4(pc.dstTris), dr = V4(pc.dstRecs);
+    for (uint k = 0u; k < 3u; k++) { dt.v[dst * 3u + k] = st.v[i * 3u + k]; dr.v[dst * 3u + k] = sr.v[i * 3u + k]; }
+}

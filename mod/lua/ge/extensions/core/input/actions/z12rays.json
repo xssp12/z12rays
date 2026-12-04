@@ -1,0 +1,4 @@
+{
+"z12rays_toggle_rt" :{"cat":"gameplay", "order": 900, "ctx": "tlua", "onDown" :"extensions.load('z12raysmenu') z12raysmenu.toggleRT()", "title": "Z12 Rays: ray tracing on/off", "desc": "Switch between Z12 Rays's ray tracing and the game's own screen-space effects (live)" },
+"z12rays_menu" :{"cat":"gameplay", "order": 901, "ctx": "tlua", "onDown" :"extensions.load('z12raysmenu') z12raysmenu.toggle()", "title": "Z12 Rays: ray tracing menu", "desc": "Open or close Z12 Rays's ray tracing menu: the switch, what each part costs, quality presets and every setting" }
+}
