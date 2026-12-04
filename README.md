@@ -10,6 +10,8 @@ its screen-space lighting passes with ray-traced ones, traced against the game's
 the game's GPU buffers each frame. No game files are modified or distributed: the ray-tracing kernels are compiled on your
 machine from your own copy of the game's shaders.
 
+Help, bug reports, release news and screenshots are on the [Z12 Rays Discord](https://discord.gg/cA8UnAsWn4).
+
 Z12 Rays is an unofficial project, not affiliated with or endorsed by BeamNG GmbH.
 
 ## What it changes
