@@ -5,6 +5,8 @@
   </picture>
 </h1>
 
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/cA8UnAsWn4)
+
 Hardware ray tracing for BeamNG.drive on Linux and Windows. Z12 Rays is a Vulkan layer that runs inside the game and replaces
 its screen-space lighting passes with ray-traced ones, traced against the game's own world geometry, which it reads from
 the game's GPU buffers each frame. No game files are modified or distributed: the ray-tracing kernels are compiled on your
