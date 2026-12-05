@@ -377,7 +377,10 @@ end
 local function overviewTab()
   local running = live and liveAge < 2
   -- status and the switch
-  if not running then
+  local okA, adapter = pcall(function() return Engine.Render.getAdapterType() end)
+  if okA and type(adapter) == 'string' and adapter ~= 'Vulkan' then
+    colored(red, 'The game runs on ' .. adapter .. ': ray tracing needs its Vulkan renderer. Start the game with "Launch (Vulkan renderer)" in its launcher, or add -gfx vk to its Steam launch options.')
+  elseif not running then
     colored(amber, live and string.format('No status from the ray tracing for %.0f s (the game paused, or it is not running).', liveAge)
       or 'Waiting for the ray tracing to report (it starts once a level is loaded).')
   elseif rtOn[0] then

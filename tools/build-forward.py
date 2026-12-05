@@ -397,7 +397,7 @@ def compile_one(e, src, key, keep):
            '-I', src, '-I', HERE, '-D', 'Z12RAYS_RT_FORWARD=1']
     for k, v in e['defs'].items(): cmd += ['-D', '%s=%s' % (k, v)]
     cmd += [os.path.join(src, e['file']), '-Fo', tmp]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
     if r.returncode != 0 or not os.path.exists(tmp):
         return None, 'dxc failed:\n' + (r.stdout + r.stderr)[-4000:]
     # the game's bindings for its resources (by name)
@@ -424,7 +424,7 @@ def compile_one(e, src, key, keep):
         gi = {x for x in gi if not (x[0] == 'Input' and x[1].startswith('BuiltIn FragCoord'))}
     if gi != oi: errs.append('stage interface differs: game only %s, Z12RAYS only %s' % (sorted(gi - oi), sorted(oi - gi)))
     if SPIRV_VAL:   # (the bindings changed above: validated again when the validator is installed)
-        v = subprocess.run([SPIRV_VAL, '--target-env', 'vulkan1.2', tmp], capture_output=True, text=True)
+        v = subprocess.run([SPIRV_VAL, '--target-env', 'vulkan1.2', tmp], capture_output=True, text=True, errors='replace')
         if v.returncode != 0: errs.append('spirv-val: ' + (v.stdout + v.stderr)[-1500:])
     if errs:
         if not keep: os.remove(tmp)

@@ -7,8 +7,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "DEST=%LOCALAPPDATA%\z12rays"
 set "KEY=HKCU\Software\Khronos\Vulkan\ImplicitLayers"
 if not "%~1"=="" if /i not "%~1"=="--config" (echo unknown argument: %1 & exit /b 1)
-set "USERDIR=%LOCALAPPDATA%\BeamNG\BeamNG.drive\current\"
-if exist "%DEST%\z12rays.conf" for /f "usebackq tokens=1,* delims==" %%a in (`findstr /b /c:"game_user_dir=" "%DEST%\z12rays.conf"`) do set "USERDIR=%%b"
+set "HERE=%~dp0"
 
 reg delete "%KEY%" /v "%DEST%\VkLayer_Z12RAYS.json" /f >nul 2>&1
 rem (the machine-wide list too, where install.bat run as administrator also registered it: needs administrator rights)
@@ -23,12 +22,16 @@ if exist "%DEST%\VkLayer_Z12RAYS.dll" (
 del /q "%DEST%\VkLayer_Z12RAYS.json" "%DEST%\z12rays-rt.dll" "%DEST%\*.spv" "%DEST%\*.old" "%DEST%\*.new" "%DEST%\z12rays.log" >nul 2>&1
 for %%D in (fwd cache python) do if exist "%DEST%\%%D" rmdir /s /q "%DEST%\%%D"
 for /d %%D in ("%DEST%\stage-*") do rmdir /s /q "%%D"
-for %%F in (mods\z12rays-rt.zip z12rays_live.json z12rays_live.json.tmp z12rays_config.json z12rays_config.json.tmp z12rays_rt_mode.txt z12rays_debug_view.txt z12rays_debug_request.txt z12rays_menu_seen.txt) do (
-    if exist "%USERDIR%%%F" del /q "%USERDIR%%%F" >nul 2>&1
+rem (the game's user folder: the mod and the files kept there, by tools\remove-user-files.ps1, before z12rays.conf, which names it)
+set "CFG="
+if /i "%~1"=="--config" set "CFG=-Config"
+if exist "%HERE%tools\remove-user-files.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%HERE%tools\remove-user-files.ps1" %CFG%
+) else (
+    echo note: tools\remove-user-files.ps1 is not beside uninstall.bat, so the in-game switch stays in the game's mods folder
 )
 if /i "%~1"=="--config" (
     del /q "%DEST%\z12rays.conf" >nul 2>&1
-    if exist "%USERDIR%z12rays_settings.txt" del /q "%USERDIR%z12rays_settings.txt" >nul 2>&1
     rmdir "%DEST%" >nul 2>&1
 )
 echo Ray tracing for BeamNG.drive is removed.

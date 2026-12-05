@@ -73,9 +73,10 @@ def replace(src, dst):
 
 
 def game_running():
-    try:
-        out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq BeamNG.drive.x64.exe', '/NH'], capture_output=True, text=True).stdout
-    except OSError:
+    try:   # (tasklist answers in the console's code page: on a German or French Windows its "no tasks" line is not UTF-8)
+        out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq BeamNG.drive.x64.exe', '/NH'], capture_output=True, text=True,
+                             errors='replace').stdout
+    except (OSError, ValueError):
         return False
     return 'beamng.drive.x64.exe' in (out or '').lower()
 
@@ -136,8 +137,8 @@ def main():
     prebuilt = os.path.join(HERE, 'prebuilt')
     for f in (LAYER, MODULE, 'z12rays-dxc.exe'):
         if not os.path.isfile(os.path.join(prebuilt, f)):
-            die('%s is missing: use the Windows release archive (it has the libraries prebuilt; building them on Windows is '
-                'not supported, cross-compile them with cmake/mingw-w64.cmake instead)' % os.path.join(prebuilt, f))
+            die('%s is missing. Extract the whole Windows release zip and run install.bat from there; if you did, your '
+                'antivirus may have removed it: restore it (or allow this folder) and run install.bat again' % os.path.join(prebuilt, f))
     os.makedirs(LIB, exist_ok=True)
     for old in glob.glob(os.path.join(LIB, '**', '*.old'), recursive=True):   # (DLLs a game had loaded at the last install)
         try:
@@ -161,7 +162,7 @@ def install(a, game, user, prebuilt, stage):
         env['Z12RAYS_DXCOMPILER'] = os.path.join(game, 'Bin64', 'dxcompiler.dll')
         if not os.path.isfile(env['Z12RAYS_DXCOMPILER']):
             die('%s is missing: verify the game\'s files in Steam, or pass --dxc with a dxc.exe' % env['Z12RAYS_DXCOMPILER'])
-    v = subprocess.run([dxc, '--version'], env=env, capture_output=True, text=True)
+    v = subprocess.run([dxc, '--version'], env=env, capture_output=True, text=True, errors='replace')
     if v.returncode != 0:
         die('the shader compiler does not run: %s' % (v.stderr or v.stdout).strip())
     say('Shader compiler: %s' % v.stdout.strip())

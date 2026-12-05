@@ -285,7 +285,7 @@ def main():
                '-fvk-u-shift', '31', '0', '-fvk-s-shift', '0', '0', '-O3',
                '-I', os.path.join(work, 'inc'), '-I', game, '-I', KERNELS, '-I', gen] + BASE + \
               [x.replace('@game@', game) for x in extra] + [source, '-Fo', target]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
         if r.returncode != 0 or not os.path.isfile(target) or os.path.getsize(target) == 0:
             failed += 1
             print('FAILED %s\n%s' % (out, (r.stderr or r.stdout).strip()), flush=True)

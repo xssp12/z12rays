@@ -6,6 +6,7 @@
 param([Parameter(Mandatory = $true)][string]$Out, [switch]$Yes)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # (Windows PowerShell's progress bar slows downloads to a crawl)
+try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }   # (Python's output below is UTF-8: -X utf8)
 
 $version = '3.15.2'
 $url = "https://www.python.org/ftp/python/$version/python-$version-embed-amd64.zip"
@@ -15,14 +16,19 @@ $own = Join-Path $dir 'python.exe'
 
 function Get-PythonPath([string]$exe, [string[]]$pre) {
     try {
-        $p = & $exe @pre -c "import sys; print(sys.executable if sys.version_info >= (3, 8) else '')" 2>$null
+        $p = & $exe @pre -X utf8 -c "import sys; print(sys.executable if sys.version_info >= (3, 8) else '')" 2>$null
         if ($LASTEXITCODE -eq 0 -and $p) { return ($p | Select-Object -First 1).Trim() }
     } catch { }
     return $null
 }
 
 function Found([string]$p) {
-    Set-Content -LiteralPath $Out -Value $p -Encoding ASCII -NoNewline
+    # (a user name with accents in the path: written as ASCII it became '?' and install.bat could not start Python. Its short
+    # 8.3 form is ASCII where the drive keeps those names; else UTF-8 without a BOM, which install.bat reads in code page 65001)
+    if ($p -match '[^\x20-\x7e]') {
+        try { $s = (New-Object -ComObject Scripting.FileSystemObject).GetFile($p).ShortPath; if ($s -and $s -notmatch '[^\x20-\x7e]') { $p = $s } } catch { }
+    }
+    [IO.File]::WriteAllText($Out, $p, (New-Object Text.UTF8Encoding $false))
     exit 0
 }
 

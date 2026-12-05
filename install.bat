@@ -19,6 +19,11 @@ if /i "%~1"=="--yes" (set "YES=-Yes") else (set ARGS=%ARGS% %1)
 shift
 goto args
 :args_done
+if not exist "%HERE%tools\install-windows.py" goto not_extracted
+rem (UTF-8 while it runs: the Python path comes back in a file, and a user name with accents in it was garbled in the
+rem console's own code page; the code page is put back at the end)
+for /f "tokens=2 delims=:." %%c in ('chcp') do set "OLDCP=%%c"
+chcp 65001 >nul
 
 set "PYFILE=%TEMP%\z12rays-python-%RANDOM%%RANDOM%.txt"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%HERE%tools\get-python.ps1" -Out "%PYFILE%" %YES%
@@ -28,14 +33,25 @@ set /p PY=<"%PYFILE%"
 del "%PYFILE%" >nul 2>&1
 "%PY%" -X utf8 "%HERE%tools\install-windows.py" %ARGS%
 if errorlevel 1 goto failed
-call :wait
-exit /b 0
+set "RC=0"
+goto finish
 
 :failed
 echo.
 echo The installation did not finish (see above).
+set "RC=1"
+goto finish
+
+:not_extracted
+rem (Windows runs a script double-clicked inside a zip from a temporary copy of that one file: the rest is not there)
+echo install.bat cannot find the rest of the release beside it (%HERE%tools).
+echo Extract the whole zip first: right-click it, choose Extract All, then run install.bat in the extracted folder.
+set "RC=1"
+
+:finish
+if defined OLDCP chcp %OLDCP% >nul
 call :wait
-exit /b 1
+exit /b %RC%
 
 :help
 echo install.bat [--game DIR] [--user DIR] [--dxc PATH] [--yes]: installs ray tracing for BeamNG.drive's Vulkan renderer
